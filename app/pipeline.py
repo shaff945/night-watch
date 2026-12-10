@@ -1,5 +1,18 @@
+import logging
 from typing import Any
+
 from app.session import Session
+from app.ledger import (
+    apply_analyst_verdict,
+    apply_money_in,
+    apply_money_out,
+    can_hold,
+    freeze_account,
+)
+from app.rule_engine import evaluate
+from app.rules_compiler import CompilationError, compile_ruleset
+
+logger = logging.getLogger("night_watch.pipeline")
 
 MONEY_IN_TYPES = {"SALARY_CREDIT", "REMITTANCE_IN"}
 MONEY_OUT_TYPES = {"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}
@@ -12,37 +25,56 @@ ACK_RESPONSE = {
 }
 
 
-def process_event(session: Session, event: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    """Phase 1 pipeline: money-in, frozen check, funds check, default APPROVE & debit."""
-    event_type = event.get("type")
+async def process_event(session: Session, event: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Full money pipeline steps 1-7 (Problem Statement §10.2)."""
+    event_type = event["type"]
 
     # Non-money events
     if event_type not in MONEY_IN_TYPES and event_type not in MONEY_OUT_TYPES:
-        if event_type == "RULES_UPDATE":
-            rules_obj = event.get("rules") or {}
+        if event_type == "SESSION_START":
+            rules_obj = event["config"].get("rules") or {}
             session.rules_raw = rules_obj
             session.ruleset_default = rules_obj.get(
                 "default", {"decision": "APPROVE", "reason": "NONE"}
             )
+            try:
+                session.rules_compiled = await compile_ruleset(rules_obj)
+            except CompilationError as exc:
+                logger.error("SESSION_START compilation failed: %s", exc)
+                session.rules_compiled = None
+                return {"error": "COMPILATION_FAILED"}, 422
+
+        elif event_type == "RULES_UPDATE":
+            rules_obj = event.get("rules") or {}
+            try:
+                compiled = await compile_ruleset(rules_obj)
+                session.rules_raw = rules_obj
+                session.rules_compiled = compiled
+                session.ruleset_default = rules_obj.get(
+                    "default", {"decision": "APPROVE", "reason": "NONE"}
+                )
+            except CompilationError as exc:
+                logger.error("RULES_UPDATE compilation failed (keeping old rules): %s", exc)
+                return {"error": "COMPILATION_FAILED"}, 422
+
+        elif event_type == "ANALYST_VERDICT":
+            apply_analyst_verdict(session, event)
+
         return dict(ACK_RESPONSE), 200
 
-    account_id = event.get("account_id")
-    amount = event.get("amount")
-
-    if account_id not in session.accounts:
-        return {"error": "UNKNOWN_ACCOUNT"}, 400
-
+    account_id = event["account_id"]
+    amount = event["amount"]
     acc = session.accounts[account_id]
 
     # Step 1: Money coming in (always credited, even if frozen)
     if event_type in MONEY_IN_TYPES:
-        acc["balance"] += amount
+        balance_after = apply_money_in(session, event)
         return {
             "decision": "APPROVE",
             "reason_codes": ["NONE"],
             "matched_rules": [],
             "actions": [],
-            "balance_after": acc["balance"],
+            "balance_after": balance_after,
             "facts": {},
             "explanation": f"Credited {amount} Taka via {event_type}.",
         }, 200
@@ -71,19 +103,39 @@ def process_event(session: Session, event: dict[str, Any]) -> tuple[dict[str, An
             "explanation": "Declined due to insufficient available balance.",
         }, 200
 
-    # Step 4-7 (Phase 1 placeholder): APPROVE and debit
-    acc["balance"] -= amount
-    if event_type == "TRANSFER" and event.get("rail") == "INTERNAL":
-        cp_acc_id = (event.get("counterparty") or {}).get("account_id")
-        if cp_acc_id in session.accounts:
-            session.accounts[cp_acc_id]["balance"] += amount
+    # Step 4: Rule engine
+    res = evaluate(session.rules_compiled, session.ruleset_default, event, session)
+    decision = res["decision"]
+    reason_codes = res["reason_codes"]
+    matched_rules = res["matched_rules"]
+    should_freeze = res["freeze"]
+    facts = res["facts"]
+
+    # Step 5: Hold capacity
+    if decision == "HOLD" and not can_hold(session, event["ts"]):
+        decision = "APPROVE"
+        reason_codes = ["HOLD_CAPACITY_EXCEEDED"]
+
+    # Step 6: Freeze
+    actions: list[dict[str, str]] = []
+    if decision == "DECLINE" and should_freeze:
+        actions = [{"type": "FREEZE", "account_id": account_id}]
+        freeze_account(session, account_id)
+
+    # Step 7: Apply money & build response
+    balance_after = apply_money_out(session, event, decision)
+
+    if matched_rules:
+        explanation = f"{decision} by {', '.join(matched_rules)} ({', '.join(reason_codes)})."
+    else:
+        explanation = f"{decision} ({', '.join(reason_codes)})."
 
     return {
-        "decision": "APPROVE",
-        "reason_codes": ["NONE"],
-        "matched_rules": [],
-        "actions": [],
-        "balance_after": acc["balance"],
-        "facts": {},
-        "explanation": "Approved (default decision).",
+        "decision": decision,
+        "reason_codes": reason_codes,
+        "matched_rules": matched_rules,
+        "actions": actions,
+        "balance_after": balance_after,
+        "facts": facts,
+        "explanation": explanation,
     }, 200

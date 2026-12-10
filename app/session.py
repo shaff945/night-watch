@@ -1,5 +1,9 @@
 import asyncio
+import inspect
+import time
 from typing import Any
+
+from app.validation import validate_event
 
 
 def strip_received_at(event: dict[str, Any]) -> dict[str, Any]:
@@ -27,7 +31,6 @@ class Session:
         self.hold_used: dict[str, int] = {}
         self.fraud_payees: set[str] = set()
 
-        # Ruleset stored raw in Phase 1; compiled in Phase 6
         rules_obj = config.get("rules") or {}
         self.rules_raw: dict[str, Any] = rules_obj
         self.rules_compiled: list[dict[str, Any]] | None = None
@@ -35,7 +38,6 @@ class Session:
             "default", {"decision": "APPROVE", "reason": "NONE"}
         )
 
-        # Condition variable (acts as lock now; used for ordering in Phase 2)
         self.cond: asyncio.Condition = asyncio.Condition()
 
 
@@ -43,39 +45,28 @@ class Session:
 SESSIONS: dict[str, Session] = {}
 
 
-def get_or_create_session(event: dict[str, Any]) -> tuple[Session | None, tuple[int, str] | None]:
-    session_id = event.get("session_id")
-    event_type = event.get("type")
-
-    if not isinstance(session_id, str) or not session_id:
-        return None, (400, "MISSING_FIELD")
-
+def get_or_create_session(event: dict[str, Any]) -> Session:
+    session_id = event["session_id"]
     if session_id in SESSIONS:
-        return SESSIONS[session_id], None
-
-    if event_type == "SESSION_START":
-        config = event.get("config")
-        if not isinstance(config, dict):
-            return None, (400, "MISSING_FIELD")
-        session = Session(session_id, config)
-        SESSIONS[session_id] = session
-        return session, None
-
-    return None, (400, "UNKNOWN_SESSION")
+        return SESSIONS[session_id]
+    session = Session(session_id, event["config"])
+    SESSIONS[session_id] = session
+    return session
 
 
 async def handle_event(event: dict[str, Any], processor) -> tuple[dict[str, Any], int]:
-    """Phase 1 handler: session lookup, per-session lock, idempotency, process."""
-    session, err = get_or_create_session(event)
+    """Validate first, then order events strictly by seq per session."""
+    # Invalid events change NO state and do NOT use up their seq
+    err = validate_event(event, SESSIONS)
     if err is not None:
         status, code = err
         return {"error": code}, status
 
-    seq = event.get("seq")
-    if type(seq) is not int or seq < 1:
-        return {"error": "INVALID_FIELD"}, 400
-
+    session = get_or_create_session(event)
+    seq = event["seq"]
     cleaned = strip_received_at(event)
+    gap_timeout = float(session.config.get("gap_timeout_ms", 1500)) / 1000.0
+    max_wait = 6.0  # Stay safely below the 8s HTTP timeout
 
     async with session.cond:
         # 1. Duplicate check
@@ -85,13 +76,60 @@ async def handle_event(event: dict[str, Any], processor) -> tuple[dict[str, Any]
                 return old_resp, old_status
             return {"error": "PAYLOAD_MISMATCH"}, 409
 
-        # 2. Process event (Phase 1: immediate, no out-of-order waiting yet)
-        resp, status = processor(session, event)
+        # 2. Stale check
+        if seq < session.next_seq or seq in session.given_up:
+            return {"error": "STALE_SEQ"}, 409
 
-        # 3. Store response & history
+        # 3. Wait for my turn in seq order
+        start = time.monotonic()
+        last_progress_time = start
+
+        while session.next_seq < seq:
+            now = time.monotonic()
+            if now - start >= max_wait:
+                while session.next_seq < seq:
+                    session.given_up.add(session.next_seq)
+                    session.next_seq += 1
+                session.cond.notify_all()
+                break
+
+            remaining = gap_timeout - (now - last_progress_time)
+            if remaining <= 0:
+                session.given_up.add(session.next_seq)
+                session.next_seq += 1
+                last_progress_time = time.monotonic()
+                session.cond.notify_all()
+                continue
+
+            wait_time = min(remaining, max_wait - (now - start))
+            prev_next = session.next_seq
+            try:
+                await asyncio.wait_for(session.cond.wait(), timeout=wait_time)
+            except asyncio.TimeoutError:
+                pass
+
+            if session.next_seq != prev_next:
+                last_progress_time = time.monotonic()
+
+            if seq in session.stored:
+                old_payload, old_resp, old_status = session.stored[seq]
+                if old_payload == cleaned:
+                    return old_resp, old_status
+                return {"error": "PAYLOAD_MISMATCH"}, 409
+
+            if seq < session.next_seq or seq in session.given_up:
+                return {"error": "STALE_SEQ"}, 409
+
+        # 4. My turn: process under session lock, store, and advance next_seq
+        if inspect.iscoroutinefunction(processor):
+            resp, status = await processor(session, event)
+        else:
+            resp, status = processor(session, event)
+
         session.stored[seq] = (cleaned, resp, status)
         if status == 200:
             session.history.append(event)
-        session.next_seq = max(session.next_seq, seq + 1)
+        session.next_seq += 1
+        session.cond.notify_all()
 
         return resp, status
